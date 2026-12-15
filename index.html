@@ -5,31 +5,126 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Входящие заявки</title>
   <style>
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
-    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
-    button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f4f6fa; color: #17233a; font: 1rem/1.55 system-ui, sans-serif; }
+    main { max-width: 44rem; margin: clamp(2rem, 8vh, 6rem) auto; padding: 0 1rem; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.25rem); letter-spacing: -.04em; margin: 0; }
+    p { margin: 0; }
+    header p { color: #526078; margin: .25rem 0 1.5rem; }
+    form, #result:not(:empty) {
+      background: white; border: 1px solid #dce2ec; border-radius: 1rem;
+      padding: clamp(1rem, 4vw, 1.6rem); box-shadow: 0 4px 14px #17233a06;
+    }
+    label, h2 { font-size: 1rem; font-weight: 650; margin: 0; }
+    textarea {
+      display: block; width: 100%; min-height: 8rem; resize: vertical;
+      margin: .6rem 0 1rem; border: 1px solid #aab5c8; border-radius: .6rem;
+      padding: .8rem 1rem; color: inherit; font: inherit;
+    }
+    button {
+      background: #234fba; color: white; border: 0; border-radius: .6rem;
+      padding: .7rem 1.2rem; font: inherit; font-weight: 600; cursor: pointer;
+    }
+    button:hover { background: #193d99; }
+    button:disabled { opacity: .7; cursor: wait; }
+    :focus-visible { outline: 3px solid #5886ee; outline-offset: 3px; }
+    #result { margin-top: 1rem; overflow-wrap: anywhere; }
+    #result p { margin-top: .5rem; white-space: pre-wrap; }
+    #result.review { background: #fff7e7; border-color: #ecc47b; color: #744309; }
+    #result.invalid { background: #fff2f2; border-color: #ecb4b4; color: #932020; }
+    .topic { display: inline-block; margin-bottom: .75rem; color: #145b48; background: #def6ed;
+      border-radius: 1rem; padding: .2rem .75rem; font-size: .9rem; font-weight: 600; }
+    @media (max-width: 30rem) { button { width: 100%; } }
   </style>
 </head>
 <body>
-  <h1>Входящие заявки</h1>
-  <form>
-    <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
-    <button type="submit">Разобрать заявку</button>
-  </form>
-  <pre id="result" aria-live="polite"></pre>
+  <main>
+    <header>
+      <h1>Входящие заявки</h1>
+      <p>Вставьте сообщение клиента, чтобы определить тему и подготовить черновик.</p>
+    </header>
+    <form>
+      <label for="message">Текст заявки</label>
+      <textarea id="message" rows="5" placeholder="Например, когда доставят мой заказ?"></textarea>
+      <button type="submit">Разобрать заявку</button>
+    </form>
+    <section id="result" role="status" aria-live="polite" aria-atomic="true"></section>
+  </main>
   <script type="module">
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const button = form.querySelector("button");
     const result = document.querySelector("#result");
+    const topics = new Map([["delivery", "Доставка"], ["pricing", "Цены"], ["other", "Другое"]]);
+    let active;
+
+    function show(title, text, state, topic) {
+      result.className = state;
+      result.replaceChildren();
+      if (topic) {
+        const badge = document.createElement("span");
+        badge.className = "topic";
+        badge.textContent = topic;
+        result.append(badge);
+      }
+      const heading = document.createElement("h2");
+      heading.textContent = title;
+      const body = document.createElement("p");
+      body.textContent = text;
+      result.append(heading, body);
+    }
+
+    function manualReview() {
+      show("Нужен ручной разбор", "Не удалось подготовить черновик. Проверьте заявку и составьте ответ вручную.", "review");
+    }
+
+    function reset() {
+      active?.abort();
+      active = undefined;
+      button.disabled = false;
+      message.removeAttribute("aria-invalid");
+      result.replaceChildren();
+      result.className = "";
+    }
+
+    function invalidInput() {
+      show("Введите текст заявки", "Сообщение не может быть пустым или состоять только из пробелов.", "invalid");
+      message.setAttribute("aria-invalid", "true");
+      message.focus();
+    }
+
+    message.addEventListener("input", reset);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      reset();
+      const text = message.value.trim();
+      if (!text) return invalidInput();
+
+      const request = new AbortController();
+      active = request;
+      button.disabled = true;
+      result.textContent = "Разбираем заявку…";
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: request.signal,
+        });
+        const data = await reply.json();
+        if (request.signal.aborted) return;
+        if (reply.status === 400 && data?.status === "invalid_input") return invalidInput();
+        if (!reply.ok || data?.status !== "ready" || !topics.has(data.topic) ||
+            typeof data.draft !== "string" || !data.draft.trim()) return manualReview();
+        show("Черновик ответа", data.draft, "ready", topics.get(data.topic));
+      } catch {
+        if (!request.signal.aborted) manualReview();
+      } finally {
+        if (active === request) {
+          active = undefined;
+          button.disabled = false;
+        }
+      }
     });
   </script>
 </body>
